@@ -1,60 +1,55 @@
-// src/pages/EditPage.jsx
+// src/EditPage.jsx
 import React, { useState, useRef, useEffect } from "react";
-import NFCWriter from "./NFCWriter"; // adjust path if needed
+import { useSearchParams, useNavigate } from "react-router-dom";
+import NFCWriterWriteOnly from "./NFCWriter";
+import { API_BASE } from "./config";
 
 export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
+  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const urlTagId = searchParams.get("tagId") || null;
+
+  // DEV toggle: set true to simulate NFC (no physical tag needed)
+  const SKIP_NFC_IN_DEV = true;
+
   const [formData, setFormData] = useState({
     name: "",
     jobTitle: "",
     linkedIn: "",
     tgId: "",
-    email: "",
+    email: ""
   });
 
-  const [isSaving, setIsSaving] = useState(false);
-  const [showNFCWriter, setShowNFCWriter] = useState(false);
-  const [savedCardData, setSavedCardData] = useState(null);
   const [profileImage, setProfileImage] = useState(
     "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&h=150&fit=crop&crop=face"
   );
+
+  const [isWorking, setIsWorking] = useState(false);
+  const [prepared, setPrepared] = useState(null);
+  const [showNFCWriter, setShowNFCWriter] = useState(false);
   const [walletAddress, setWalletAddress] = useState(null);
+  const [error, setError] = useState("");
   const fileInputRef = useRef(null);
 
   useEffect(() => {
-    // optionally attempt to connect Phantom; keep non-blocking
+    // Attempt to get Phantom wallet (non-blocking)
     (async function tryWallet() {
       if (window?.solana && window.solana.isPhantom) {
         try {
           const resp = await window.solana.connect({ onlyIfTrusted: true });
           setWalletAddress(resp?.publicKey?.toString() || null);
         } catch (e) {
-          // ignore - user not connected / not trusted
+          // ignore
         }
       }
     })();
   }, []);
 
-  const loadSavedData = async () => {
-    if (!walletAddress) return;
-    try {
-      const res = await fetch(`/api/card-data/${walletAddress}`);
-      if (!res.ok) return;
-      const json = await res.json();
-      if (json && typeof json === "object") {
-        setFormData((prev) => ({ ...prev, ...json }));
-        if (json.profileImage) setProfileImage(json.profileImage);
-      }
-    } catch (err) {
-      console.warn("loadSavedData error:", err);
-    }
+  // helpers
+  const handleInputChange = (field, value) => {
+    setFormData(prev => ({ ...prev, [field]: value }));
+    setError("");
   };
-
-  useEffect(() => {
-    if (walletAddress) loadSavedData();
-  }, [walletAddress]);
-
-  const handleInputChange = (field, value) =>
-    setFormData((prev) => ({ ...prev, [field]: value }));
 
   const triggerFilePicker = () => fileInputRef.current?.click();
 
@@ -70,39 +65,97 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
     reader.readAsDataURL(f);
   };
 
-  const handleStartNFC = async () => {
-    // basic validation
-    if (!formData.name?.trim() || !formData.email?.trim()) {
-      alert("Please provide at least Name and Email to write to NFC tag.");
-      return;
+  const buildCardData = () => ({
+    name: formData.name?.trim(),
+    title: formData.jobTitle || "",
+    company: formData.linkedIn || "",
+    tgId: formData.tgId || "",
+    email: formData.email?.trim(),
+    profileImage,
+    walletAddress: walletAddress || null
+  });
+
+  // safe API helper that returns parsed json or throws
+  const apiCall = async (path, options = {}) => {
+    const url = `${API_BASE}${path}`;
+    const res = await fetch(url, options);
+    const text = await res.text();
+    const json = text ? JSON.parse(text) : null;
+    if (!res.ok) {
+      throw new Error(json?.message || json?.error || `HTTP ${res.status}`);
     }
+    return json;
+  };
 
-    setIsSaving(true);
+  // When user presses "Write to NFC Tag"
+  const handleStartNFC = async () => {
+    if (!formData.name?.trim()) { setError("Please enter your name"); return; }
+    if (!formData.email?.trim()) { setError("Please enter your email"); return; }
 
-    const cardData = {
-      name: formData.name,
-      title: formData.jobTitle,
-      company: formData.linkedIn || "",
-      tgId: formData.tgId || "",
-      email: formData.email,
-      profileImage,
-      walletAddress: walletAddress || null,
-    };
+    setIsWorking(true);
+    setError("");
+    const cardData = buildCardData();
 
-    setSavedCardData(cardData);
-    setShowNFCWriter(true);
-    setIsSaving(false);
+    try {
+      // 1) PREPARE on backend (creates DB record and tagId)
+      const json = await apiCall("/api/nfc/prepare-nfc-write", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cardData, tagId: urlTagId || undefined })
+      });
+
+      if (!json || !json.success) {
+        throw new Error(json?.message || "Prepare failed");
+      }
+
+      // store prepared info
+      setPrepared({
+        tagId: json.tagId,
+        cardId: json.cardId,
+        nfcData: json.nfcData
+      });
+
+      // if dev mode, skip real NFC. Confirm immediately and navigate.
+      if (SKIP_NFC_IN_DEV) {
+        const confirmJson = await apiCall("/api/nfc/confirm-nfc-write", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tagId: json.tagId, cardId: json.cardId })
+        });
+
+        if (!confirmJson || !confirmJson.success) throw new Error(confirmJson?.message || "Confirm failed");
+        // go to save contact page with tagId
+        const tid = json.tagId;
+        if (onNavigateToSaveContact) onNavigateToSaveContact(tid);
+        else navigate(`/save?tagId=${encodeURIComponent(tid)}`);
+        return;
+      }
+
+      // otherwise show NFC writer UI to perform actual device write
+      setShowNFCWriter(true);
+    } catch (err) {
+      console.error("Prepare/Save error:", err);
+      setError("Save failed: " + (err?.message || "Unknown error"));
+    } finally {
+      setIsWorking(false);
+    }
   };
 
   const handleNFCSuccess = (result) => {
-    console.log("NFC Write successful:", result);
-    alert(`NFC write successful! Tag ID: ${result.tagId || "unknown"}`);
-    if (onNavigateToSaveContact) onNavigateToSaveContact(result.tagId || null);
+    const tid = result?.tagId || prepared?.tagId;
+    if (onNavigateToSaveContact) onNavigateToSaveContact(tid);
+    else navigate(`/save?tagId=${encodeURIComponent(tid)}`);
   };
 
   const handleNFCError = (err) => {
     console.error("NFC error:", err);
-    alert("NFC write/read failed: " + (err?.message || err));
+    setError("NFC write failed: " + (err?.message || err));
+  };
+
+  const handleCancelNFC = () => {
+    setShowNFCWriter(false);
+    setPrepared(null);
+    setError("");
   };
 
   return (
@@ -110,11 +163,12 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
       <div className="container">
         {/* Header */}
         <div className="header">
-          <button className="back-btn" onClick={onNavigateBack} aria-label="Back">
+          <button className="back-btn" onClick={onNavigateBack || (() => window.history.back())} aria-label="Back">
             <span>←</span>
           </button>
           <div className="header-info">
             <h1>Edit NFC Card</h1>
+            {urlTagId && <div className="tag-id">Tag: {urlTagId}</div>}
             {walletAddress && (
               <div className="wallet-display">
                 <span className="wallet-badge">👛 Wallet Connected</span>
@@ -123,115 +177,69 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           </div>
         </div>
 
+        {/* Error */}
+        {error && (<div className="error-message">{error}</div>)}
+
         {/* Profile */}
         <div className="profile-section">
           <div className="profile-image-container">
             <div className="profile-image-wrapper">
               <img src={profileImage} alt="Profile" className="profile-image" />
-              <button className="edit-image-btn" onClick={triggerFilePicker}>
-                Edit
-              </button>
+              <button className="edit-image-btn" onClick={triggerFilePicker}>Edit</button>
             </div>
-            <input
-              type="file"
-              accept="image/*"
-              ref={fileInputRef}
-              style={{ display: "none" }}
-              onChange={handleFileChange}
-            />
+            <input type="file" accept="image/*" ref={fileInputRef} style={{ display: "none" }} onChange={handleFileChange} />
           </div>
         </div>
 
-        {/* Form */}
+        {/* Form fields */}
         <div className="form-section">
           <div className="form-group">
-            <label>Name</label>
-            <input
-              className="form-input"
-              type="text"
-              placeholder="Enter your name"
-              value={formData.name}
-              onChange={(e) => handleInputChange("name", e.target.value)}
-            />
+            <label>Name *</label>
+            <input className="form-input" type="text" placeholder="Enter your name" value={formData.name} onChange={(e) => handleInputChange("name", e.target.value)} />
+          </div>
+
+          <div className="form-group">
+            <label>Email *</label>
+            <input className="form-input" type="email" placeholder="Enter your email" value={formData.email} onChange={(e) => handleInputChange("email", e.target.value)} />
           </div>
 
           <div className="form-group">
             <label>Job Title</label>
-            <input
-              className="form-input"
-              type="text"
-              placeholder="Enter your job title"
-              value={formData.jobTitle}
-              onChange={(e) => handleInputChange("jobTitle", e.target.value)}
-            />
+            <input className="form-input" type="text" placeholder="Enter your job title" value={formData.jobTitle} onChange={(e) => handleInputChange("jobTitle", e.target.value)} />
           </div>
 
           <div className="form-group">
-            <label>LinkedIn (or Company)</label>
-            <input
-              className="form-input"
-              type="text"
-              placeholder="LinkedIn or Company"
-              value={formData.linkedIn}
-              onChange={(e) => handleInputChange("linkedIn", e.target.value)}
-            />
+            <label>LinkedIn / Company</label>
+            <input className="form-input" type="text" placeholder="LinkedIn or Company" value={formData.linkedIn} onChange={(e) => handleInputChange("linkedIn", e.target.value)} />
           </div>
 
           <div className="form-group">
             <label>Telegram ID</label>
-            <input
-              className="form-input"
-              type="text"
-              placeholder="Enter Telegram ID"
-              value={formData.tgId}
-              onChange={(e) => handleInputChange("tgId", e.target.value)}
-            />
-          </div>
-
-          <div className="form-group">
-            <label>Email Id</label>
-            <input
-              className="form-input"
-              type="email"
-              placeholder="Enter your email"
-              value={formData.email}
-              onChange={(e) => handleInputChange("email", e.target.value)}
-            />
+            <input className="form-input" type="text" placeholder="Enter Telegram ID" value={formData.tgId} onChange={(e) => handleInputChange("tgId", e.target.value)} />
           </div>
         </div>
 
-        {/* NFC Writer Section - Positioned at the bottom */}
+        {/* NFC Writer Section */}
         {showNFCWriter ? (
           <div className="nfc-writer-section">
             <h3 className="nfc-title">Tap NFC tag to write</h3>
-            <NFCWriter
-              cardData={savedCardData}
+            <p className="nfc-instructions">Hold your NFC tag near the device to write your contact information</p>
+            <NFCWriterWriteOnly
+              cardData={buildCardData()}
               onSuccess={handleNFCSuccess}
               onError={handleNFCError}
               backendAuth={false}
+              prepared={prepared}
+              campaignBaseUrl={window.location.origin + "/campaign"}
             />
-            <button
-              className="cancel-nfc-btn"
-              onClick={() => setShowNFCWriter(false)}
-            >
-              Cancel
-            </button>
+            <button className="cancel-nfc-btn" onClick={handleCancelNFC}>Cancel NFC Write</button>
           </div>
         ) : (
           <div className="action-section">
-            <button 
-              className="write-nfc-btn" 
-              onClick={handleStartNFC} 
-              disabled={isSaving}
-            >
-              {isSaving ? (
-                <>
-                  <div className="spinner" /> Preparing…
-                </>
-              ) : (
-                "Write to NFC Tag"
-              )}
+            <button className="write-nfc-btn" onClick={handleStartNFC} disabled={isWorking}>
+              {isWorking ? (<><div className="spinner" /> Preparing…</>) : ("Write to NFC Tag")}
             </button>
+            {SKIP_NFC_IN_DEV && (<div className="dev-notice">Development mode: NFC writing is simulated</div>)}
           </div>
         )}
       </div>
@@ -265,7 +273,7 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           display: flex;
           align-items: flex-start;
           gap: 15px;
-          margin-bottom: 30px;
+          margin-bottom: 20px;
         }
 
         .back-btn {
@@ -284,6 +292,10 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           flex-shrink: 0;
         }
 
+        .back-btn:hover {
+          background: #444;
+        }
+
         .header-info {
           flex: 1;
         }
@@ -294,6 +306,12 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           margin: 0 0 8px 0;
         }
 
+        .tag-id {
+          font-size: 12px;
+          color: #ccc;
+          margin-bottom: 5px;
+        }
+
         .wallet-badge {
           background: #4caf50;
           color: white;
@@ -301,6 +319,15 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           border-radius: 12px;
           font-size: 12px;
           font-weight: 500;
+        }
+
+        .error-message {
+          background: #d32f2f;
+          color: white;
+          padding: 12px;
+          border-radius: 8px;
+          margin-bottom: 20px;
+          font-size: 14px;
         }
 
         .profile-section {
@@ -332,6 +359,11 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           padding: 4px 8px;
           font-size: 12px;
           cursor: pointer;
+          transition: all 0.2s ease;
+        }
+
+        .edit-image-btn:hover {
+          background: #444;
         }
 
         .form-section {
@@ -367,7 +399,6 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           border-color: #007AFF;
         }
 
-        /* Action Section - Fixed at bottom */
         .action-section {
           margin-top: auto;
           padding-top: 20px;
@@ -384,6 +415,10 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           font-weight: 600;
           cursor: pointer;
           transition: all 0.2s ease;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 8px;
         }
 
         .write-nfc-btn:hover:not(:disabled) {
@@ -397,7 +432,6 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           transform: none;
         }
 
-        /* NFC Writer Section */
         .nfc-writer-section {
           margin-top: auto;
           padding-top: 20px;
@@ -407,9 +441,15 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
 
         .nfc-title {
           color: #fff;
-          margin-bottom: 16px;
+          margin-bottom: 8px;
           font-size: 16px;
           font-weight: 500;
+        }
+
+        .nfc-instructions {
+          color: #ccc;
+          font-size: 14px;
+          margin-bottom: 20px;
         }
 
         .cancel-nfc-btn {
@@ -429,6 +469,13 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           background: #2a2a2a;
         }
 
+        .dev-notice {
+          text-align: center;
+          color: #ffa500;
+          font-size: 12px;
+          margin-top: 8px;
+        }
+
         .spinner {
           width: 16px;
           height: 16px;
@@ -436,8 +483,6 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           border-top: 2px solid #000;
           border-radius: 50%;
           animation: spin 1s linear infinite;
-          display: inline-block;
-          margin-right: 8px;
         }
 
         @keyframes spin {
@@ -465,17 +510,6 @@ export default function EditPage({ onNavigateBack, onNavigateToSaveContact }) {
           .write-nfc-btn {
             padding: 14px;
             font-size: 15px;
-          }
-        }
-
-        @media (max-height: 700px) {
-          .page {
-            align-items: flex-start;
-            padding: 10px;
-          }
-          
-          .container {
-            min-height: auto;
           }
         }
       `}</style>

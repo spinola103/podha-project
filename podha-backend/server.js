@@ -20,12 +20,14 @@ const PORT = process.env.PORT || 5000;
 // connect to MongoDB first, then start server
 connectDB()
   .then(() => {
-    console.log(
-      '✅ Server: MongoDB connected. Current MONGO_URI =',
-      process.env.MONGO_URI
-        ? process.env.MONGO_URI.replace(/(\/\/).*?:.*?@/, '//$1REDACTED@')
-        : 'NOT SET'
-    );
+    const mongoUri = process.env.MONGO_URI;
+    let safeUri = 'NOT SET';
+    if (mongoUri) {
+      // this regex replaces username:password@ with REDACTED@
+      safeUri = mongoUri.replace(/\/\/(.*?):(.*?)@/, '//REDACTED@');
+    }
+
+    console.log('✅ Server: MongoDB connected. Current MONGO_URI =', safeUri);
 
     app.listen(PORT, () =>
       console.log(`🚀 Server running on port ${PORT}`)
